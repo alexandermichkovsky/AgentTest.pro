@@ -1,0 +1,36 @@
+# Umgebungsvariablen / Secrets
+.env
+*.env
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+
+# Virtuelle Umgebung
+.venv*/
+venv/
+env/
+
+# ChromaDB (wird lokal neu aufgebaut)
+chroma_db/
+
+# Generierte Test-Ausgaben
+generated_tests/
+test_snapshots/
+screenshots/
+
+# pytest
+.pytest_cache/
+*.pytest_cache
+
+# IDE
+.vscode/
+.idea/
+*.iml
+
+# OS
+.DS_Store
+Thumbs.db
