@@ -20,8 +20,15 @@ Checkpointing:
 """
 
 import os
+import sys
 import argparse
 from dotenv import load_dotenv
+
+# Ausgabe auf UTF-8 — sonst UnicodeEncodeError bei ✓/✗/→, wenn stdout unter Windows
+# in Datei oder Pipe umgeleitet wird (dann gilt die ANSI-Codepage cp1252)
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
 
 # Langfuse ist optional — API-Pfad je nach Version unterschiedlich
 try:
@@ -141,23 +148,47 @@ ROUTE_TOOL = {
 }
 
 
+def _erzwungene_route(last_agent: str, limit_erreicht: bool, report_fertig: bool) -> str | None:
+    """Harte Routing-Regeln, die vor jeder LLM-Entscheidung greifen. None = LLM entscheidet."""
+    if last_agent == "report_agent":
+        return "FINISH"
+    if limit_erreicht:
+        return "FINISH" if report_fertig else "report_agent"
+    if last_agent == "repair_agent":
+        return "executor_agent"
+    return None
+
+
+def _korrigiere_route(next_agent: str, repair_attempts: int, report_fertig: bool) -> str:
+    """Korrigiert LLM-Entscheidungen, die Code-Invarianten verletzen."""
+    if next_agent == "repair_agent" and repair_attempts >= MAX_REPAIRS:
+        return "report_agent"
+    if next_agent == "FINISH" and not report_fertig:
+        return "report_agent"
+    return next_agent
+
+
 @observe(name="supervisor")
 def supervisor(state: TeamState) -> str:
     """
     Ersetzt: supervisor_node() aus main.py + LangGraph-Routing.
     Gibt den Namen des nächsten Agents zurück, oder 'FINISH'.
 
-    Hardcoded Guardrail bleibt identisch zu main.py:
-      repair_agent → executor_agent ist nicht verhandelbar.
+    Hardcoded Guardrails bleiben identisch zu main.py:
+      Iterationslimit → Report erzwingen, repair_agent → executor_agent,
+      nach report_agent → FINISH, max. MAX_REPAIRS Reparaturen.
     """
-    # ── Guardrail — Code-Invariante schlägt LLM-Entscheidung ─────────────────
-    if state.last_agent == "repair_agent":
-        print(f"[SUPERVISOR] iter={state.iterations} → executor_agent (Guardrail: nach repair immer executor)")
+    report_fertig = any(r["agent"] == "report_agent" for r in state.test_results)
+
+    # ── Guardrails — Code-Invariante schlägt LLM-Entscheidung ────────────────
+    erzwungen = _erzwungene_route(state.last_agent, state.iterations > MAX_ITERATIONS, report_fertig)
+    if erzwungen:
+        print(f"[SUPERVISOR] iter={state.iterations} → {erzwungen} (Guardrail)")
         langfuse_context.update_current_observation(
-            output="executor_agent",
-            metadata={"reason": "guardrail: repair_agent → executor_agent"},
+            output=erzwungen,
+            metadata={"reason": f"guardrail: last_agent={state.last_agent}"},
         )
-        return "executor_agent"
+        return erzwungen
 
     # ── Kontext für LLM aufbauen ──────────────────────────────────────────────
     executor_results = [r for r in state.test_results if r["agent"] == "executor_agent"]
@@ -203,21 +234,24 @@ def supervisor(state: TeamState) -> str:
 
     if tool_block is None:
         # Sollte bei tool_choice="any" nicht passieren — defensiver Fallback
-        print("[SUPERVISOR] WARN: kein tool_use block — Fallback FINISH")
+        fallback = _korrigiere_route("FINISH", state.repair_attempts, report_fertig)
+        print(f"[SUPERVISOR] WARN: kein tool_use block — Fallback {fallback}")
         langfuse_context.update_current_observation(
-            output="FINISH",
+            output=fallback,
             metadata={"reason": "fallback: kein tool_use block"},
         )
-        return "FINISH"
+        return fallback
 
     decision = tool_block.input
-    next_agent = decision["next"]
     reasoning  = decision.get("reasoning", "")
+    next_agent = _korrigiere_route(decision["next"], state.repair_attempts, report_fertig)
 
     print(
         f"[SUPERVISOR] iter={state.iterations} repair={state.repair_attempts} "
-        f"last={state.last_agent} → {next_agent}: {reasoning[:70]}"
+        f"last={state.last_agent} → {decision['next']}: {reasoning[:70]}"
     )
+    if next_agent != decision["next"]:
+        print(f"[SUPERVISOR] Guardrail: {decision['next']} → {next_agent}")
 
     langfuse_context.update_current_observation(
         input=f"last_agent={state.last_agent}, executor_status={executor_status}",
@@ -253,7 +287,9 @@ def run_pipeline(state: TeamState) -> TeamState:
         metadata={"thread_id": state.thread_id},
     )
 
-    while state.iterations < MAX_ITERATIONS:
+    # Kein Schleifen-Limit hier: der Supervisor erzwingt nach MAX_ITERATIONS
+    # report_agent und danach FINISH — so endet jeder Lauf mit einem Report
+    while True:
         state.iterations += 1
 
         # Supervisor entscheidet (inkl. Guardrail)
@@ -274,9 +310,6 @@ def run_pipeline(state: TeamState) -> TeamState:
 
         # Checkpoint nach jedem Schritt — ersetzt MemorySaver
         save_checkpoint(state)
-
-    else:
-        print(f"[ORCHESTRATOR] Max iterations ({MAX_ITERATIONS}) erreicht")
 
     langfuse_context.update_current_observation(
         output=f"last_agent={state.last_agent}, iterations={state.iterations}",

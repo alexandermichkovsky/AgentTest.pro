@@ -318,6 +318,11 @@ def build_index(
         print(f"\nSwagger indexieren: {swagger_source}")
         try:
             swagger_docs = SwaggerIndexer(swagger_source).to_documents()
+            # URL-Metadatum ergänzen — main.py / agent_nodes.py filtern Retrieval nach Host der Ziel-App
+            app_url = base_url or (swagger_source if swagger_source.startswith("http") else None)
+            if app_url:
+                for doc in swagger_docs:
+                    doc.metadata.setdefault("url", app_url)
             docs.extend(swagger_docs)
             print(f"  ✓ {len(swagger_docs)} Dokumente aus Swagger")
         except Exception as e:

@@ -18,11 +18,13 @@ Architektur:
 import ast
 import re
 import os
+import sys
 import json
 import glob
 import subprocess
 from datetime import date
 from typing import TypedDict, Annotated, Literal
+from urllib.parse import urlparse
 from dotenv import load_dotenv
 
 from langgraph.graph import StateGraph, START, END
@@ -41,6 +43,12 @@ from langchain_core.output_parsers import StrOutputParser
 from pydantic import BaseModel
 
 load_dotenv()
+
+# Ausgabe auf UTF-8 — sonst UnicodeEncodeError bei ✓/✗/→, wenn stdout unter Windows
+# in Datei oder Pipe umgeleitet wird (dann gilt die ANSI-Codepage cp1252)
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
 
 # ─── ChromaDB ─────────────────────────────────────────────────────────────────
 
@@ -66,6 +74,7 @@ def _get_vectorstore() -> Chroma:
 
 MEMBERS = ["app_context_agent", "strategy_agent", "testdata_agent", "codegen_agent", "executor_agent", "repair_agent", "report_agent"]
 MAX_REPAIRS = 3
+MAX_ITERATIONS = 16  # Supervisor-Limit — danach wird nur noch der Report erzwungen
 
 llm = ChatAnthropic(model="claude-sonnet-4-6", max_tokens=4096)
 llm_codegen = ChatAnthropic(model="claude-sonnet-4-6", max_tokens=8192)  # Codegen braucht mehr Platz
@@ -158,35 +167,65 @@ def _extract_failed_test_names(pytest_output: str) -> list[str]:
     return list(set(failed))
 
 
+def _funktions_start(node: ast.FunctionDef) -> int:
+    """Erste Zeile der Funktion inkl. Decorators — node.lineno zeigt nur auf die def-Zeile."""
+    return min([node.lineno] + [d.lineno for d in node.decorator_list])
+
+
 def _extract_function_source(script: str, func_name: str) -> str | None:
-    """Extrahiert den Quellcode einer einzelnen Funktion per AST."""
+    """Extrahiert den Quellcode einer einzelnen Funktion per AST — inkl. Decorators."""
     try:
         tree = ast.parse(script)
         lines = script.splitlines()
         for node in ast.walk(tree):
             if isinstance(node, ast.FunctionDef) and node.name == func_name:
-                start = node.lineno - 1
-                end = node.end_lineno
-                return "\n".join(lines[start:end])
+                return "\n".join(lines[_funktions_start(node) - 1:node.end_lineno])
     except Exception:
         pass
     return None
 
 
 def _replace_function_in_script(script: str, func_name: str, new_func: str) -> str:
-    """Ersetzt eine einzelne Funktion im Skript per AST — Rest bleibt unverändert."""
+    """
+    Ersetzt eine einzelne Funktion im Skript per AST — Rest bleibt unverändert.
+    Lässt das LLM die Decorators weg (z.B. @pytest.mark.parametrize), bleiben die originalen erhalten.
+    """
     try:
         tree = ast.parse(script)
         lines = script.splitlines()
         for node in ast.walk(tree):
             if isinstance(node, ast.FunctionDef) and node.name == func_name:
-                start = node.lineno - 1
-                end = node.end_lineno
+                start = _funktions_start(node) - 1
                 new_lines = new_func.splitlines()
-                return "\n".join(lines[:start] + new_lines + lines[end:])
+                if node.decorator_list and not new_func.lstrip().startswith("@"):
+                    new_lines = lines[start:node.lineno - 1] + new_lines
+                return "\n".join(lines[:start] + new_lines + lines[node.end_lineno:])
     except Exception:
         pass
     return script
+
+
+def _test_namen(script: str) -> set[str]:
+    """Namen aller Testfunktionen im Skript — leer bei Syntaxfehler."""
+    try:
+        return {n.name for n in ast.walk(ast.parse(script))
+                if isinstance(n, ast.FunctionDef) and n.name.startswith("test_")}
+    except SyntaxError:
+        return set()
+
+
+def _fallback_repair_ok(original: str, repariert: str) -> bool:
+    """Komplett-Repair nur übernehmen, wenn er valide ist und keine Testfunktion verliert
+    (z.B. weil die LLM-Antwort am Token-Limit abgeschnitten wurde)."""
+    if not _validate_python(repariert, "REPAIR-Fallback-gesamt"):
+        print("[REPAIR] ✗ Fallback-Skript ungültig — Original bleibt")
+        return False
+    fehlend = _test_namen(original) - _test_namen(repariert)
+    if fehlend:
+        print(f"[REPAIR] ✗ Fallback hat {len(fehlend)} Testfunktion(en) verloren "
+              f"(z.B. {sorted(fehlend)[:3]}) — Original bleibt")
+        return False
+    return True
 
 
 def _build_dom_context(dom_snapshots: list[dict], failed_names: list[str]) -> str:
@@ -220,6 +259,64 @@ def _relevant_pytest_output(pytest_output: str, func_name: str) -> str:
         if in_block and line.startswith("_____"):
             in_block = False
     return "\n".join(relevant[:60])
+
+# ─── Retrieval Hilfsfunktionen ────────────────────────────────────────────────
+
+def _host(url: str) -> str:
+    """Hostname aus voller URL oder nacktem Host ('the-internet.herokuapp.com')."""
+    if not url:
+        return ""
+    if "://" not in url:
+        url = "//" + url
+    return (urlparse(url).hostname or "").lower()
+
+
+def _lade_docs(query: str, target_url: str, k: int = 8, k_llm: int = 0) -> list:
+    """
+    Similarity-Search mit zwei Schutzmechanismen:
+    - Nur Docs der Ziel-App (Host-Vergleich). Docs ohne URL-Metadatum (Swagger-Endpoints aus
+      Indizes vor dem Indexer-Fix) sind keiner App zuordenbar und werden übersprungen.
+    - LLM-generierte Docs (Strategie) auf k_llm begrenzt — sie dürfen die Fakten nicht verdrängen.
+    """
+    ziel_host = _host(target_url)
+    kandidaten = _get_vectorstore().similarity_search(query, k=k * 5)
+    passend = [d for d in kandidaten if _host(d.metadata.get("url", "")) == ziel_host]
+    ohne_url = sum(1 for d in kandidaten if not d.metadata.get("url"))
+    if ohne_url:
+        print(f"[RAG] {ohne_url} Docs ohne URL übersprungen — ggf. mit Indexer.py neu indexieren")
+    llm_docs = [d for d in passend if d.metadata.get("generated") == "llm"][:k_llm]
+    fakten = [d for d in passend if d.metadata.get("generated") != "llm"]
+    return fakten[:k - len(llm_docs)] + llm_docs
+
+
+def _loesche_llm_docs(url: str) -> int:
+    """Entfernt LLM-generierte Docs früherer Läufe für diese URL — verhindert Duplikate in ChromaDB."""
+    vs = _get_vectorstore()
+    ids = vs.get(where={"$and": [{"generated": "llm"}, {"url": url}]})["ids"]
+    if ids:
+        vs.delete(ids=ids)
+    return len(ids)
+
+# ─── Routing-Regeln ───────────────────────────────────────────────────────────
+
+def _erzwungene_route(last_agent: str, limit_erreicht: bool, report_fertig: bool) -> str | None:
+    """Harte Routing-Regeln, die vor jeder LLM-Entscheidung greifen. None = LLM entscheidet."""
+    if last_agent == "report_agent":
+        return "FINISH"
+    if limit_erreicht:
+        return "FINISH" if report_fertig else "report_agent"
+    if last_agent == "repair_agent":
+        return "executor_agent"
+    return None
+
+
+def _korrigiere_route(next_agent: str, repair_attempts: int, report_fertig: bool) -> str:
+    """Korrigiert LLM-Entscheidungen, die Code-Invarianten verletzen."""
+    if next_agent == "repair_agent" and repair_attempts >= MAX_REPAIRS:
+        return "report_agent"
+    if next_agent == "FINISH" and not report_fertig:
+        return "report_agent"
+    return next_agent
 
 # ─── Supervisor ───────────────────────────────────────────────────────────────
 
@@ -259,16 +356,14 @@ def supervisor_node(state: TeamState) -> dict:
     iterations = state.get("iterations", 0)
     repair_attempts = state.get("repair_attempts", 0)
     last_agent = state.get("last_agent", "keiner")
+    report_fertig = any(r["agent"] == "report_agent" for r in state.get("test_results", []))
 
-    if iterations >= 16:
-        print("[SUPERVISOR] Max iterations → FINISH")
-        return {"next": "FINISH", "iterations": iterations + 1}
-
-    # ── Guardrail: repair_agent → executor_agent ist nicht verhandelbar ───
+    # ── Guardrails: Iterationslimit, repair → executor, nach Report FINISH ───
     # LLMs rationalisieren hier zuverlässig falsch — Code-Invariante schlägt Prompt
-    if last_agent == "repair_agent":
-        print(f"[SUPERVISOR] iter={iterations} → executor_agent (Guardrail: nach repair immer executor)")
-        return {"next": "executor_agent", "iterations": iterations + 1}
+    erzwungen = _erzwungene_route(last_agent, iterations >= MAX_ITERATIONS, report_fertig)
+    if erzwungen:
+        print(f"[SUPERVISOR] iter={iterations} → {erzwungen} (Guardrail)")
+        return {"next": erzwungen, "iterations": iterations + 1}
 
     # ── Alle anderen Übergänge: LLM entscheidet ───────────────────────────
     executor_results = [r for r in state.get("test_results", []) if r["agent"] == "executor_agent"]
@@ -288,17 +383,20 @@ def supervisor_node(state: TeamState) -> dict:
         *state["messages"],
     ]
     decision = supervisor_llm.invoke(messages)
+    next_agent = _korrigiere_route(decision.next, repair_attempts, report_fertig)
     print(f"[SUPERVISOR] iter={iterations} repair={repair_attempts} last={last_agent} → {decision.next}: {decision.reasoning[:70]}")
-    return {"next": decision.next, "iterations": iterations + 1}
+    if next_agent != decision.next:
+        print(f"[SUPERVISOR] Guardrail: {decision.next} → {next_agent}")
+    return {"next": next_agent, "iterations": iterations + 1}
 
 # ─── App Context Agent — kein LLM ────────────────────────────────────────────
 
 def app_context_node(state: TeamState) -> dict:
     print("[APP_CONTEXT] Query an ChromaDB (kein LLM)...")
-    vs = _get_vectorstore()
 
+    # Nur Fakten der Ziel-App — keine LLM-Strategien früherer Läufe als Basis für die neue Strategie
     query = f"Selektoren Endpoints Felder Schema Struktur für {state['target_url']}"
-    docs = vs.similarity_search(query, k=8)
+    docs = _lade_docs(query, state["target_url"], k=8, k_llm=0)
 
     context = "\n\n".join([
         f"[{doc.metadata.get('type','?')}]\n{doc.page_content}"
@@ -357,10 +455,9 @@ def testdata_node(state: TeamState) -> dict:
     print("[TESTDATA] Generiere Testdaten-JSON aus ChromaDB...")
     heute = date.today().isoformat()
 
-    # ChromaDB nochmal abfragen — jetzt inkl. Strategie-Docs
-    vs = _get_vectorstore()
+    # ChromaDB nochmal abfragen — jetzt inkl. Strategie-Docs (max. 4, Rest Fakten)
     query = f"Testdaten Selektoren Strategie Testfälle Fehlermeldungen für {state['target_url']}"
-    docs = vs.similarity_search(query, k=8)
+    docs = _lade_docs(query, state["target_url"], k=8, k_llm=4)
 
     context = "\n\n".join([
         f"[{doc.metadata.get('type','?')}]\n{doc.page_content}"
@@ -467,6 +564,10 @@ def strategy_node(state: TeamState) -> dict:
     vs = _get_vectorstore()
     from langchain_core.documents import Document
     generated = []
+
+    geloescht = _loesche_llm_docs(url)
+    if geloescht:
+        print(f"[STRATEGY] {geloescht} alte Strategie-Docs für {url} aus ChromaDB entfernt")
 
     type_map = {
         "strategy":   "test_strategy",
@@ -631,8 +732,12 @@ def executor_node(state: TeamState) -> dict:
     print(f"[EXECUTOR] pytest {script_path}")
     try:
         proc = subprocess.run(
-            ["python", "-m", "pytest", script_path, "-v", "--tb=short", "--no-header"],
+            # sys.executable statt "python" — sonst landet pytest unter Windows im System-Python ohne playwright
+            [sys.executable, "-m", "pytest", script_path, "-v", "--tb=short", "--no-header"],
             capture_output=True, text=True, timeout=120,
+            # pytest-Ausgabe einheitlich als UTF-8 — Testnamen/Meldungen mit Sonderzeichen
+            encoding="utf-8", errors="replace",
+            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
         )
         output = proc.stdout + ("\n" + proc.stderr if proc.stderr.strip() else "")
         passed = proc.returncode == 0
@@ -683,7 +788,7 @@ Typische Fixes:
 - "Locator expected to be visible" → echten Selektor im HTML-Snapshot suchen
 - Text-Assertions → tatsächlichen Text im HTML prüfen, to_contain_text() anpassen
 
-WICHTIG: Gib NUR die korrigierte Funktion zurück.
+WICHTIG: Gib NUR die korrigierte Funktion zurück (inkl. ihrer Decorators wie @pytest.mark.parametrize).
 Keine Imports, keine anderen Funktionen, keine Markdown-Fences, keine Erklärungen."""
 
 REPAIR_PROMPT_FULL = """Du bist ein Playwright-Experte. Repariere dieses fehlerhafte pytest-Skript.
@@ -719,12 +824,16 @@ def repair_node(state: TeamState) -> dict:
     # ── Fallback: kein Diff möglich ──────────────────────────────────────────
     if not failed_names:
         print("[REPAIR] Keine Testnamen extrahierbar — Fallback auf komplettes Skript")
-        chain = ChatPromptTemplate.from_template(REPAIR_PROMPT_FULL) | llm | StrOutputParser()
+        # Komplettes Skript senden (früher [:4000] → LLM gab gekürztes Skript zurück, Tests gingen verloren)
+        # llm_codegen: 8192 Output-Tokens, damit das reparierte Skript vollständig zurückkommt
+        chain = ChatPromptTemplate.from_template(REPAIR_PROMPT_FULL) | llm_codegen | StrOutputParser()
         raw = chain.invoke({
             "pytest_output": pytest_output[:2000],
-            "current_script": current_script[:4000],
+            "current_script": current_script,
         })
         fixed_script = _clean_code(raw, "REPAIR-Fallback")
+        if not _fallback_repair_ok(current_script, fixed_script):
+            fixed_script = current_script
         with open(script_path, "w", encoding="utf-8") as f:
             f.write(fixed_script)
         return {

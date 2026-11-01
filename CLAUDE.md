@@ -38,19 +38,25 @@ app_context → strategy → testdata → codegen → executor → [repair → e
 
 | Agent | LLM | Purpose |
 |---|---|---|
-| `app_context_agent` | none | Similarity search in ChromaDB (k=8) for selectors, endpoints, schema |
-| `strategy_agent` | Haiku 4.5 | Generates 4 ISTQB-style docs (test strategy, test concept, risk analysis, acceptance criteria); writes them **back into ChromaDB** and to `generated_tests/strategy_<thread>/01–04_*.md`. Runs once (`strategy_done`) |
-| `testdata_agent` | Sonnet 4.6 | Re-queries ChromaDB (now incl. strategy docs) and produces test-data JSON (valid user, selectors, invalid/edge cases, expected messages) |
+| `app_context_agent` | none | `_lade_docs` (k=8, facts only, no LLM docs) for selectors, endpoints, schema |
+| `strategy_agent` | Haiku 4.5 | Generates ISTQB-style strategy docs, replacing earlier LLM docs for the same URL in ChromaDB. Variant A: 4 calls → 4 docs + `strategy_<thread>/01–04_*.md`. Variant B: 1 combined call → 1 doc + `strategy_<thread>/teststrategie.md`. Runs once (`strategy_done`) |
+| `testdata_agent` | Sonnet 4.6 | `_lade_docs` again, now allowing strategy docs (max 4 in A, 1 in B), and produces test-data JSON (valid user, selectors, invalid/edge cases, expected messages) |
 | `codegen_agent` | Sonnet 4.6 (8192 tokens) | Generates the full pytest+Playwright script `generated_tests/test_<thread>.py` (AAA pattern, German test names) |
 | `executor_agent` | none | Runs `pytest` as subprocess (120 s timeout); collects conftest DOM snapshots on failure |
 | `repair_agent` | Sonnet 4.6 | Diff-based repair of only the failed test functions, with DOM context. Max 3 attempts |
 | `report_agent` | Sonnet 4.6 | Writes `generated_tests/report_<thread>.md` |
 
-The **Supervisor** lets an LLM pick the next agent via structured output, but enforces invariants in code: after `repair_agent` always comes `executor_agent`, and the loop stops after 16 iterations.
+The **Supervisor** lets an LLM pick the next agent via structured output, but enforces invariants in code (`_erzwungene_route` before the LLM, `_korrigiere_route` after it):
+- after `repair_agent` always `executor_agent`; after `report_agent` always `FINISH`
+- `repair_agent` is replaced by `report_agent` once `MAX_REPAIRS` is reached
+- `FINISH` without a report becomes `report_agent`
+- after `MAX_ITERATIONS` (16) only the report is forced, then `FINISH` — every run ends with a report
 
 ### Two Implementations of the Same Pipeline
 
-Prompts and helper functions are kept identical across both variants — when changing one, change the other too.
+Helper functions (AST repair, retrieval, routing rules) and most prompts are kept identical across both variants — when changing one, change the other too. Known intentional differences: Variant B's single combined strategy call, per-function syntax validation in B's repair.
+
+The executor must start pytest via `sys.executable`, never `"python"`: on Windows a bare `"python"` spawned from the venv resolves to an interpreter without `playwright`, so `conftest.py` fails to import and no test runs.
 
 | | Variant A — LangGraph | Variant B — Anthropic SDK |
 |---|---|---|
@@ -75,7 +81,7 @@ Prompts and helper functions are kept identical across both variants — when ch
 
 ### Configuration
 
-- Variant A: constants at the top of `main.py` (`MAX_REPAIRS`, `CHROMA_PATH`, `EMBEDDING_MODEL`, LLM instances). Iteration limit (16) and executor timeout (120 s) are hardcoded inline in `supervisor_node` / `executor_node`.
+- Variant A: constants at the top of `main.py` (`MAX_REPAIRS`, `MAX_ITERATIONS`, `CHROMA_PATH`, `EMBEDDING_MODEL`, LLM instances). Executor timeout (120 s) is hardcoded inline in `executor_node`.
 - Variant B: `MAX_REPAIRS`, `MAX_ITERATIONS`, `MODEL_SONNET`, `MODEL_HAIKU` centralized in `agent_state.py`.
 - Models: `claude-sonnet-4-6`, `claude-haiku-4-5-20251001`. Embeddings: `sentence-transformers/all-MiniLM-L6-v2`. Vector store: `./chroma_db`.
 
@@ -106,7 +112,8 @@ LANGFUSE_BASE_URL=...
 
 - **Comments and variable names are in German** throughout the codebase.
 - Generated tests intentionally have no try/except — `conftest.py` handles all failure diagnostics automatically.
-- Repair is token-efficient: failed test names are parsed from pytest output, only those functions are extracted via AST and sent to the LLM with filtered pytest output + DOM snapshot, then spliced back in. Falls back to full-script repair if no names are found, and to the original script if the result is not valid Python.
+- Repair is token-efficient: failed test names are parsed from pytest output, only those functions are extracted via AST (including decorators such as `@pytest.mark.parametrize`) and sent to the LLM with filtered pytest output + DOM snapshot, then spliced back in. If the LLM drops the decorators, the originals are kept. Falls back to full-script repair (whole script, 8192 output tokens) if no names are found; that result is only accepted if it is valid Python and keeps every `test_*` function — otherwise the original script stays. A repair attempt always counts, even if nothing could be repaired.
+- Retrieval (`_lade_docs`) only returns docs whose `url` metadata matches the target host; docs without `url` (Swagger endpoints indexed before `Indexer.py` started setting it) are skipped with a hint to reindex. LLM-generated docs are capped so they cannot crowd out facts.
 - The supervisor enforces `repair_agent → executor_agent` ordering in code, overriding LLM routing decisions.
 - `_clean_code` validates syntax via AST, strips markdown fences, and trims preamble before saving any LLM-generated code.
 - Strategy docs are fed back into ChromaDB so the testdata agent's retrieval includes them (RAG feedback loop).
