@@ -5,85 +5,110 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Commands
 
 ```bash
-# Run the main agent pipeline (generates, executes, and repairs tests)
+# Variant A — LangGraph pipeline (target configured at the bottom of main.py)
 python main.py
 
-# Build the ChromaDB knowledge base with hardcoded test data
+# Variant B — pure Anthropic SDK pipeline with JSON checkpoints + resume
+python agent_main.py --url https://the-internet.herokuapp.com/login --thread run_005
+python agent_main.py --thread run_005 --reset   # delete checkpoint, start fresh
+
+# Build the ChromaDB knowledge base with hardcoded test data (the-internet.herokuapp.com)
 python knowledge_base.py
 
-# Index a target app (crawl live pages + parse OpenAPI/Swagger specs)
+# Index a target app (crawl live pages + optionally parse an OpenAPI/Swagger spec)
 python Indexer.py --url https://target-url.com --pages /login --reset
+python Indexer.py --url https://target-url.com --swagger https://target-url.com/swagger.json --pages /login
 
 # Run generated tests manually
 python -m pytest generated_tests/test_*.py -v --tb=short
-
-# Run a single generated test file
 python -m pytest generated_tests/test_run_001.py -v --tb=short
 ```
 
-Dependencies are managed via pip (no pyproject.toml or requirements.txt in repo). Key packages: `langchain`, `langchain-anthropic`, `langgraph`, `playwright`, `chromadb`, `sentence-transformers`, `pytest`.
+Dependencies are managed via pip in the `.venv311` virtualenv (no pyproject.toml or requirements.txt in repo). Key packages: `langchain`, `langchain-anthropic`, `langchain-chroma`, `langchain-huggingface`, `langgraph`, `anthropic`, `langfuse` (optional), `playwright`, `chromadb`, `sentence-transformers`, `pytest`, `python-dotenv`, `requests`.
 
 ## Architecture
 
-This is a **5-agent LangGraph pipeline** that auto-generates, executes, and self-repairs Playwright pytest tests against a target web application.
+A **7-agent pipeline** that derives a test strategy from a knowledge base, then auto-generates, executes and self-repairs Playwright pytest tests against a target web application.
 
 ### Agent Flow
 
 ```
-RAG Agent → Codegen Agent → Executor Agent → [Repair Agent → Executor Agent]* → Report Agent
+app_context → strategy → testdata → codegen → executor → [repair → executor]* → report
 ```
 
-- **RAG Agent** (`main.py`): Queries ChromaDB vector store for selectors, test data, and UI patterns relevant to the target URL.
-- **Codegen Agent** (`main.py`): LLM generates a full pytest+Playwright test script using AAA (Arrange-Act-Assert) pattern based on RAG context.
-- **Executor Agent** (`main.py`): Runs `pytest` as a subprocess (no LLM). On failure, `conftest.py` auto-captures DOM snapshots and screenshots.
-- **Repair Agent** (`main.py`): Uses diff-based repair — extracts only failed test functions and sends them to the LLM with DOM snapshot context. Max 3 repair cycles.
-- **Report Agent** (`main.py`): Generates a markdown report in `generated_tests/`.
+| Agent | LLM | Purpose |
+|---|---|---|
+| `app_context_agent` | none | Similarity search in ChromaDB (k=8) for selectors, endpoints, schema |
+| `strategy_agent` | Haiku 4.5 | Generates 4 ISTQB-style docs (test strategy, test concept, risk analysis, acceptance criteria); writes them **back into ChromaDB** and to `generated_tests/strategy_<thread>/01–04_*.md`. Runs once (`strategy_done`) |
+| `testdata_agent` | Sonnet 4.6 | Re-queries ChromaDB (now incl. strategy docs) and produces test-data JSON (valid user, selectors, invalid/edge cases, expected messages) |
+| `codegen_agent` | Sonnet 4.6 (8192 tokens) | Generates the full pytest+Playwright script `generated_tests/test_<thread>.py` (AAA pattern, German test names) |
+| `executor_agent` | none | Runs `pytest` as subprocess (120 s timeout); collects conftest DOM snapshots on failure |
+| `repair_agent` | Sonnet 4.6 | Diff-based repair of only the failed test functions, with DOM context. Max 3 attempts |
+| `report_agent` | Sonnet 4.6 | Writes `generated_tests/report_<thread>.md` |
 
-The **Supervisor** (`main.py`) routes between agents and enforces sequencing via hardcoded guardrails (not just LLM routing).
+The **Supervisor** lets an LLM pick the next agent via structured output, but enforces invariants in code: after `repair_agent` always comes `executor_agent`, and the loop stops after 16 iterations.
+
+### Two Implementations of the Same Pipeline
+
+Prompts and helper functions are kept identical across both variants — when changing one, change the other too.
+
+| | Variant A — LangGraph | Variant B — Anthropic SDK |
+|---|---|---|
+| Files | `main.py` (everything in one file) | `agent_main.py` (orchestrator + supervisor), `agent_nodes.py` (7 nodes + helpers), `agent_state.py` (state + checkpointing + central config) |
+| Orchestration | `StateGraph` + conditional edges | plain `while` loop over `AGENT_MAP` |
+| State | `TypedDict`, nodes return partial dicts | `@dataclass TeamState`, nodes mutate in place |
+| Supervisor routing | `with_structured_output(RouteDecision)` | `route_to_agent` tool with `tool_choice={"type": "any"}` |
+| Checkpointing | in-memory `MemorySaver` | atomic JSON in `checkpoints/<thread>.json`, auto-resume, `--reset` |
+| Tracing | LangSmith | Langfuse (optional, no-op fallback if not installed/configured) |
+| Target config | edit `TARGET_URL` / `THREAD_ID` at bottom of `main.py` | `--url` / `--thread` CLI args |
 
 ### Key Files
 
 | File | Purpose |
 |------|---------|
-| `main.py` | All agent nodes, supervisor, LangGraph state/graph definition |
-| `Indexer.py` | Playwright web crawler + OpenAPI parser to build the knowledge base |
-| `knowledge_base.py` | Hardcoded test data/selectors loader for the-internet.herokuapp.com |
-| `conftest.py` | pytest hooks: captures DOM + screenshots on test failure as JSON/HTML for repair context |
-| `mcp_tools.py` | Optional MCP protocol tool definitions |
+| `main.py` | Variant A: all agent nodes, supervisor, LangGraph graph |
+| `agent_main.py` / `agent_nodes.py` / `agent_state.py` | Variant B (see above) |
+| `Indexer.py` | `PlaywrightCrawler` (live selectors/buttons/headings) + `SwaggerIndexer` (OpenAPI fields/types/validations) → ChromaDB |
+| `knowledge_base.py` | Hardcoded schema/selectors/test data for the-internet.herokuapp.com login |
+| `conftest.py` | Autouse fixture + `pytest_runtest_makereport` hook: on failure saves DOM HTML, JSON metadata and screenshot |
+| `mcp_tools.py` / `playwright_subgraph.py` | Experimental ReAct subgraph driving a browser via an MCP server on `localhost:3001`. **Not wired into either pipeline** |
 
-### Configuration (main.py)
+### Configuration
 
-```python
-llm = ChatAnthropic(model="claude-sonnet-4-6", max_tokens=4096)       # supervisor/repair/report
-llm_codegen = ChatAnthropic(model="claude-sonnet-4-6", max_tokens=8192) # codegen
-MAX_REPAIRS = 3
-MAX_ITERATIONS = 16       # supervisor loop limit
-EXECUTOR_TIMEOUT = 120    # pytest subprocess timeout (seconds)
-CHROMA_PATH = "./chroma_db"
-EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
-```
+- Variant A: constants at the top of `main.py` (`MAX_REPAIRS`, `CHROMA_PATH`, `EMBEDDING_MODEL`, LLM instances). Iteration limit (16) and executor timeout (120 s) are hardcoded inline in `supervisor_node` / `executor_node`.
+- Variant B: `MAX_REPAIRS`, `MAX_ITERATIONS`, `MODEL_SONNET`, `MODEL_HAIKU` centralized in `agent_state.py`.
+- Models: `claude-sonnet-4-6`, `claude-haiku-4-5-20251001`. Embeddings: `sentence-transformers/all-MiniLM-L6-v2`. Vector store: `./chroma_db`.
 
-### Output Directories
+### Output Directories (all git-ignored except `checkpoints/`)
 
-- `generated_tests/` — Generated `test_run_*.py` scripts and `report_run_*.md` reports
-- `test_snapshots/` — DOM HTML and JSON metadata captured by conftest on failures
-- `screenshots/` — PNG screenshots captured on test failure (`fehler_*.png`)
-- `chroma_db/` — Persistent ChromaDB vector store
+- `generated_tests/` — `test_<thread>.py`, `report_<thread>.md`, `strategy_<thread>/` docs
+- `test_snapshots/` — DOM HTML + JSON metadata from conftest (cleared before each executor run)
+- `screenshots/` — failure screenshots (`fehler_*.png`)
+- `checkpoints/` — Variant B JSON state per thread
+- `chroma_db/` — persistent ChromaDB vector store
 
 ### Environment Variables (`.env`)
 
 ```
 ANTHROPIC_API_KEY=...
+# LangSmith — Variant A only
 LANGSMITH_API_KEY=...
 LANGCHAIN_TRACING_V2=true
 LANGCHAIN_PROJECT="testing-agent-phase4"
+LANGCHAIN_ENDPOINT=...
+# Langfuse — Variant B only (optional)
+LANGFUSE_SECRET_KEY=...
+LANGFUSE_PUBLIC_KEY=...
+LANGFUSE_BASE_URL=...
 ```
 
 ## Key Design Decisions
 
 - **Comments and variable names are in German** throughout the codebase.
 - Generated tests intentionally have no try/except — `conftest.py` handles all failure diagnostics automatically.
-- Repair is token-efficient: only failed functions are sent to the LLM, not the full script. AST manipulation extracts and replaces individual functions.
+- Repair is token-efficient: failed test names are parsed from pytest output, only those functions are extracted via AST and sent to the LLM with filtered pytest output + DOM snapshot, then spliced back in. Falls back to full-script repair if no names are found, and to the original script if the result is not valid Python.
 - The supervisor enforces `repair_agent → executor_agent` ordering in code, overriding LLM routing decisions.
-- Code generation strips markdown fences and validates Python syntax via AST before saving.
-- To change the target app, update `TARGET_URL` and `THREAD_ID` at the bottom of `main.py` and rebuild the knowledge base with `Indexer.py`.
+- `_clean_code` validates syntax via AST, strips markdown fences, and trims preamble before saving any LLM-generated code.
+- Strategy docs are fed back into ChromaDB so the testdata agent's retrieval includes them (RAG feedback loop).
+- Variant B sanitizes `thread_id` (only `[A-Za-z0-9_-]`) before it is used in any file path.
+- To change the target app: rebuild the knowledge base with `Indexer.py`, then set `TARGET_URL`/`THREAD_ID` in `main.py` or pass `--url`/`--thread` to `agent_main.py`. Note the initial task prompt (login-focused, with test credentials) is hardcoded in both entry points.

@@ -897,9 +897,9 @@ if __name__ == "__main__":
     try:
         result = app.invoke(
             {
-                "messages": [HumanMessage(content=(
-                    "Teste den Login-Bereich vollständig: Happy Path, Fehlerfälle, Sonderzeichen. "
-                    "Bekannte Test-Credentials: username='tomsmith', password='SuperSecretPassword!'"
+           "messages": [HumanMessage(content=(
+                "Teste den Login-Bereich vollständig: Happy Path, Fehlerfälle, Sonderzeichen. "
+                "Bekannte Test-Credentials: username='tomsmith', password='SuperSecretPassword!'"
                 ))],
                 "test_results": [],
                 "iterations": 0,
