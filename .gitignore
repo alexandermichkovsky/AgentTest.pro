@@ -22,6 +22,9 @@ generated_tests/
 test_snapshots/
 screenshots/
 
+# Pipeline-Checkpoints (agent_main.py, pro Thread-ID)
+checkpoints/
+
 # pytest
 .pytest_cache/
 *.pytest_cache

@@ -79,7 +79,7 @@ Prompts and helper functions are kept identical across both variants — when ch
 - Variant B: `MAX_REPAIRS`, `MAX_ITERATIONS`, `MODEL_SONNET`, `MODEL_HAIKU` centralized in `agent_state.py`.
 - Models: `claude-sonnet-4-6`, `claude-haiku-4-5-20251001`. Embeddings: `sentence-transformers/all-MiniLM-L6-v2`. Vector store: `./chroma_db`.
 
-### Output Directories (all git-ignored except `checkpoints/`)
+### Output Directories (all git-ignored)
 
 - `generated_tests/` — `test_<thread>.py`, `report_<thread>.md`, `strategy_<thread>/` docs
 - `test_snapshots/` — DOM HTML + JSON metadata from conftest (cleared before each executor run)
