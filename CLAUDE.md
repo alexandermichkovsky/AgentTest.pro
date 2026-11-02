@@ -39,12 +39,12 @@ app_context → strategy → testdata → codegen → executor → [repair → e
 | Agent | LLM | Purpose |
 |---|---|---|
 | `app_context_agent` | none | `_lade_docs` (k=8, facts only, no LLM docs) for selectors, endpoints, schema |
-| `strategy_agent` | Haiku 4.5 | Generates ISTQB-style strategy docs, replacing earlier LLM docs for the same URL in ChromaDB. Variant A: 4 calls → 4 docs + `strategy_<thread>/01–04_*.md`. Variant B: 1 combined call → 1 doc + `strategy_<thread>/teststrategie.md`. Runs once (`strategy_done`) |
-| `testdata_agent` | Sonnet 4.6 | `_lade_docs` again, now allowing strategy docs (max 4 in A, 1 in B), and produces test-data JSON (valid user, selectors, invalid/edge cases, expected messages) |
-| `codegen_agent` | Sonnet 4.6 (8192 tokens) | Generates the full pytest+Playwright script `generated_tests/test_<thread>.py` (AAA pattern, German test names) |
-| `executor_agent` | none | Runs `pytest` as subprocess (120 s timeout); collects conftest DOM snapshots on failure |
-| `repair_agent` | Sonnet 4.6 | Diff-based repair of only the failed test functions, with DOM context. Max 3 attempts |
-| `report_agent` | Sonnet 4.6 | Writes `generated_tests/report_<thread>.md` |
+| `strategy_agent` | Haiku 5.5 (effort medium) | Generates ISTQB-style strategy docs, replacing earlier LLM docs for the same URL in ChromaDB. Variant A: 4 calls → 4 docs + `strategy_<thread>/01–04_*.md`. Variant B: 1 combined call → 1 doc + `strategy_<thread>/teststrategie.md`. Runs once (`strategy_done`) |
+| `testdata_agent` | Sonnet 5.5 (effort medium) | `_lade_docs` again, now allowing strategy docs (max 4 in A, 1 in B), and produces test-data JSON (valid user, selectors, invalid/edge cases, expected messages) |
+| `codegen_agent` | Opus 5.5 (effort high, 64000 tokens, streamed) | Generates the full pytest+Playwright script `generated_tests/test_<thread>.py` (AAA pattern, German test names) |
+| `executor_agent` | none | Runs `pytest` as subprocess (`EXECUTOR_TIMEOUT` = 600 s, unbuffered); on timeout keeps the partial output so failed test names stay extractable; collects conftest DOM snapshots on failure |
+| `repair_agent` | Opus 5.5 (effort high) | Diff-based repair of only the failed test functions, with DOM context. Max 3 attempts |
+| `report_agent` | Sonnet 5.5 (effort medium) | Writes `generated_tests/report_<thread>.md` |
 
 The **Supervisor** lets an LLM pick the next agent via structured output, but enforces invariants in code (`_erzwungene_route` before the LLM, `_korrigiere_route` after it):
 - after `repair_agent` always `executor_agent`; after `report_agent` always `FINISH`
@@ -63,7 +63,7 @@ The executor must start pytest via `sys.executable`, never `"python"`: on Window
 | Files | `main.py` (everything in one file) | `agent_main.py` (orchestrator + supervisor), `agent_nodes.py` (7 nodes + helpers), `agent_state.py` (state + checkpointing + central config) |
 | Orchestration | `StateGraph` + conditional edges | plain `while` loop over `AGENT_MAP` |
 | State | `TypedDict`, nodes return partial dicts | `@dataclass TeamState`, nodes mutate in place |
-| Supervisor routing | `with_structured_output(RouteDecision)` | `route_to_agent` tool with `tool_choice={"type": "any"}` |
+| Supervisor routing | `with_structured_output(RouteDecision, method="json_schema")` | `output_config.format` JSON schema (`ROUTE_SCHEMA`) |
 | Checkpointing | in-memory `MemorySaver` | atomic JSON in `checkpoints/<thread>.json`, auto-resume, `--reset` |
 | Tracing | LangSmith | Langfuse (optional, no-op fallback if not installed/configured) |
 | Target config | edit `TARGET_URL` / `THREAD_ID` at bottom of `main.py` | `--url` / `--thread` CLI args |
@@ -81,9 +81,11 @@ The executor must start pytest via `sys.executable`, never `"python"`: on Window
 
 ### Configuration
 
-- Variant A: constants at the top of `main.py` (`MAX_REPAIRS`, `MAX_ITERATIONS`, `CHROMA_PATH`, `EMBEDDING_MODEL`, LLM instances). Executor timeout (120 s) is hardcoded inline in `executor_node`.
-- Variant B: `MAX_REPAIRS`, `MAX_ITERATIONS`, `MODEL_SONNET`, `MODEL_HAIKU` centralized in `agent_state.py`.
-- Models: `claude-sonnet-4-6`, `claude-haiku-4-5-20251001`. Embeddings: `sentence-transformers/all-MiniLM-L6-v2`. Vector store: `./chroma_db`.
+- Variant A: constants at the top of `main.py` (`MAX_REPAIRS`, `MAX_ITERATIONS`, `EXECUTOR_TIMEOUT`, `CHROMA_PATH`, `EMBEDDING_MODEL`, LLM instances).
+- Variant B: `MAX_REPAIRS`, `MAX_ITERATIONS`, `EXECUTOR_TIMEOUT`, `MODEL_OPUS`, `MODEL_SONNET`, `MODEL_HAIKU` centralized in `agent_state.py`.
+- Models: `claude-opus-5-5` (codegen, repair), `claude-sonnet-5-5` (supervisor at effort low, testdata, report), `claude-haiku-5-5` (strategy). Variant A: `MODEL_*` + LLM instances at the top of `main.py`; Variant B: `MODEL_*` in `agent_state.py`, effort per call in `agent_nodes.py`.
+- 5.5-model rules: thinking is always on and counts toward `max_tokens` (set effort, don't disable thinking); forced `tool_choice` (`any`/`tool`) returns a 400 — use structured outputs; responses may start with `thinking` blocks, so read blocks by `type`; no `temperature`/`top_p`/`top_k`. Opus/Sonnet requests send `fallbacks: "default"` (beta `server-side-fallback-2026-07-01`, via `extra_body` because the pinned SDK lacks the parameter) so a refusal reruns on a fallback model; Haiku 5.5 has no fallback.
+- Embeddings: `sentence-transformers/all-MiniLM-L6-v2`. Vector store: `./chroma_db`.
 
 ### Output Directories (all git-ignored)
 

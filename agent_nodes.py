@@ -61,7 +61,10 @@ from langchain_chroma import Chroma
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_core.documents import Document
 
-from agent_state import TeamState, MAX_REPAIRS, MODEL_SONNET, MODEL_HAIKU
+from agent_state import (
+    TeamState, MAX_REPAIRS, EXECUTOR_TIMEOUT, MODEL_OPUS, MODEL_SONNET, MODEL_HAIKU,
+    FALLBACK_BETA, MODELLE_MIT_FALLBACK,
+)
 
 load_dotenv()
 
@@ -98,32 +101,66 @@ def _get_vectorstore() -> Chroma:
 
 # ─── LLM-Helper — ersetzt ChatAnthropic | ChatPromptTemplate | StrOutputParser ──
 
+def _sende(params: dict, stream: bool = False):
+    """
+    Schickt einen Messages-Request. Für Opus/Sonnet mit server-seitigem Fallback:
+    lehnt das Modell ab (stop_reason "refusal"), läuft derselbe Request auf einem
+    Fallback-Modell weiter. Das SDK kennt 'fallbacks' noch nicht → extra_body.
+    stream=True für große max_tokens (sonst HTTP-Timeout-Gefahr), Ergebnis ist
+    in beiden Fällen die fertige Message.
+    """
+    api = _client.messages
+    if params["model"] in MODELLE_MIT_FALLBACK:
+        api = _client.beta.messages
+        params = {**params, "betas": [FALLBACK_BETA], "extra_body": {"fallbacks": "default"}}
+    if stream:
+        with api.stream(**params) as s:
+            return s.get_final_message()
+    return api.create(**params)
+
+
 @observe(as_type="generation")
 def _llm_call(
     system: str,
     user: str,
     model: str = MODEL_SONNET,
-    max_tokens: int = 4096,
+    max_tokens: int = 16000,
+    effort: str = "medium",
+    stream: bool = False,
 ) -> str:
     """
     Zentraler LLM-Aufruf. Ersetzt jedes:
         chain = ChatPromptTemplate.from_template(PROMPT) | llm | StrOutputParser()
         result = chain.invoke({...})
 
+    Die 5.5-Modelle denken immer (adaptiv) — effort steuert wie viel, und das
+    Denken zählt gegen max_tokens. Antwort-Blöcke deshalb nach type lesen.
+
     Langfuse trackt automatisch: Model, Token-Verbrauch, Input, Output.
     """
     langfuse_context.update_current_observation(
         model=model,
         input=[{"role": "user", "content": user}],
-        metadata={"system_preview": system[:300] if system else ""},
+        metadata={"system_preview": system[:300] if system else "", "effort": effort},
     )
 
-    response = _client.messages.create(
-        model=model,
-        max_tokens=max_tokens,
-        system=system,
-        messages=[{"role": "user", "content": user}],
-    )
+    params = {
+        "model": model,
+        "max_tokens": max_tokens,
+        "messages": [{"role": "user", "content": user}],
+        "output_config": {"effort": effort},
+    }
+    if system:
+        params["system"] = system
+    response = _sende(params, stream=stream)
+
+    if response.stop_reason == "refusal":
+        # SDK 0.85 kennt stop_details noch nicht → kommt als dict statt als Objekt
+        details = getattr(response, "stop_details", None)
+        kategorie = details.get("category") if isinstance(details, dict) else getattr(details, "category", None)
+        raise RuntimeError(f"Anfrage von {response.model} abgelehnt (Kategorie: {kategorie})")
+    if response.stop_reason == "max_tokens":
+        print(f"[LLM] WARN: {model} hat max_tokens={max_tokens} erreicht — Antwort evtl. abgeschnitten")
 
     text_block = next(
         (block for block in response.content if block.type == "text"),
@@ -527,7 +564,8 @@ def strategy_node(state: TeamState) -> None:
         system="",
         user=STRATEGY_PROMPT.replace("{context}", context),
         model=MODEL_HAIKU,
-        max_tokens=2048,
+        max_tokens=8000,  # Platz für Denken + Antwort
+        effort="medium",
     )
 
     # 1 Dokument in ChromaDB (statt 4) — vorher alte Strategie-Docs dieser URL entfernen
@@ -598,7 +636,8 @@ def testdata_node(state: TeamState) -> None:
               .replace("{url}", state.target_url)
               .replace("{heute}", heute)),
         model=MODEL_SONNET,
-        max_tokens=4096,
+        max_tokens=16000,
+        effort="medium",
     )
 
     print(f"[TESTDATA] ✓ Testdaten-JSON generiert (Datum: {heute})")
@@ -639,8 +678,10 @@ def codegen_node(state: TeamState) -> None:
               .replace("{url}", state.target_url)
               .replace("{task}", task)
               .replace("{test_data}", test_data)),
-        model=MODEL_SONNET,
-        max_tokens=8192,
+        model=MODEL_OPUS,
+        max_tokens=64000,  # Skript (~6k Tokens) + Denken; nur per Streaming ohne Timeout-Risiko
+        effort="high",
+        stream=True,
     )
 
     script = _clean_code(raw, "CODEGEN")
@@ -683,6 +724,15 @@ def _collect_dom_snapshots() -> list[dict]:
     return snapshots
 
 
+def _als_text(daten: bytes | str | None) -> str:
+    """TimeoutExpired.stdout ist je nach Plattform bytes, str oder None."""
+    if daten is None:
+        return ""
+    if isinstance(daten, bytes):
+        return daten.decode("utf-8", errors="replace")
+    return daten
+
+
 def _clear_snapshots() -> None:
     for path in glob.glob("test_snapshots/*"):
         try:
@@ -714,16 +764,21 @@ def executor_node(state: TeamState) -> None:
     try:
         proc = subprocess.run(
             [sys.executable, "-m", "pytest", script_path, "-v", "--tb=short", "--no-header"],
-            capture_output=True, text=True, timeout=120,
+            capture_output=True, text=True, timeout=EXECUTOR_TIMEOUT,
             # pytest-Ausgabe einheitlich als UTF-8 — Testnamen/Meldungen mit Sonderzeichen
             encoding="utf-8", errors="replace",
-            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+            # ungepuffert, damit beim Timeout die bis dahin geschriebene Ausgabe nicht im Puffer verloren geht
+            env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"},
         )
         output = proc.stdout + ("\n" + proc.stderr if proc.stderr.strip() else "")
         passed = proc.returncode == 0
         returncode = proc.returncode
-    except subprocess.TimeoutExpired:
-        output, passed, returncode = "Timeout nach 120s", False, -1
+    except subprocess.TimeoutExpired as e:
+        # Bisherige Ausgabe behalten — die "-v"-Zeilen der bis dahin fehlgeschlagenen Tests braucht
+        # der Repair-Agent, sonst bleibt ihm nur die teure Komplett-Reparatur
+        output = _als_text(e.stdout) + f"\nTimeout nach {EXECUTOR_TIMEOUT}s — pytest abgebrochen"
+        passed, returncode = False, -1
+        print(f"[EXECUTOR] ✗ Timeout nach {EXECUTOR_TIMEOUT}s")
     except FileNotFoundError:
         output, passed, returncode = "pytest nicht gefunden", False, -1
 
@@ -789,13 +844,16 @@ def repair_node(state: TeamState) -> None:
     if not failed_names:
         print("[REPAIR] Keine Testnamen extrahierbar — Fallback auf komplettes Skript")
         # Komplettes Skript senden (früher [:4000] → LLM gab gekürztes Skript zurück, Tests gingen verloren)
-        # 8192 Output-Tokens, damit das reparierte Skript vollständig zurückkommt
+        # 64000 Output-Tokens (gestreamt), damit das reparierte Skript samt Denken vollständig zurückkommt
         raw = _llm_call(
             system="",
             user=(REPAIR_PROMPT_FULL
                   .replace("{pytest_output}", pytest_output[:2000])
                   .replace("{current_script}", current_script)),
-            max_tokens=8192,
+            model=MODEL_OPUS,
+            max_tokens=64000,
+            effort="high",
+            stream=True,
         )
         fixed_script = _clean_code(raw, "REPAIR-Fallback")
         if not _fallback_repair_ok(current_script, fixed_script):
@@ -844,6 +902,8 @@ def repair_node(state: TeamState) -> None:
                   .replace("{pytest_output}", relevant_output[:1000])
                   .replace("{dom_context}", dom_context[:1500])
                   .replace("{failed_function}", func_source)),
+            model=MODEL_OPUS,
+            effort="high",
         )
         fixed_func = _clean_code(raw_func, f"REPAIR-{func_name}")
         candidate = _replace_function_in_script(fixed_script, func_name, fixed_func)
@@ -918,6 +978,8 @@ def report_node(state: TeamState) -> None:
               .replace("{repair_attempts}", str(state.repair_attempts))
               .replace("{repair_history}", str(repair_history))
               .replace("{pytest_output}", last_executor["result"][:3000])),
+        model=MODEL_SONNET,
+        effort="medium",
     )
 
     report_path = f"generated_tests/report_{state.thread_id}.md"

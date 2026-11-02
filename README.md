@@ -12,12 +12,12 @@ app_context_agent → strategy_agent → testdata_agent → codegen_agent
 | Agent | Modell | Aufgabe |
 |---|---|---|
 | `app_context_agent` | — (kein LLM) | Holt rohe App-Dokumentation aus ChromaDB |
-| `strategy_agent` | Claude Haiku | Erstellt Teststrategie, Testkonzepte und Akzeptanzkriterien |
-| `testdata_agent` | Claude Sonnet | Generiert Testdaten-JSON aus App-Kontext |
-| `codegen_agent` | Claude Sonnet | Generiert vollständiges pytest+Playwright-Skript (AAA-Muster) |
+| `strategy_agent` | Claude Haiku 5.5 | Erstellt Teststrategie, Testkonzepte und Akzeptanzkriterien |
+| `testdata_agent` | Claude Sonnet 5.5 | Generiert Testdaten-JSON aus App-Kontext |
+| `codegen_agent` | Claude Opus 5.5 | Generiert vollständiges pytest+Playwright-Skript (AAA-Muster) |
 | `executor_agent` | — (kein LLM) | Führt pytest als Subprocess aus, `conftest.py` erfasst Fehler-Snapshots |
-| `repair_agent` | Claude Sonnet | Repariert nur fehlgeschlagene Testfunktionen (max. 3 Zyklen) |
-| `report_agent` | Claude Sonnet | Erstellt strukturierten Markdown-Bericht |
+| `repair_agent` | Claude Opus 5.5 | Repariert nur fehlgeschlagene Testfunktionen (max. 3 Zyklen) |
+| `report_agent` | Claude Sonnet 5.5 | Erstellt strukturierten Markdown-Bericht |
 
 ## Setup
 
@@ -126,7 +126,7 @@ Alle Parameter befinden sich im oberen Bereich von `main.py`:
 ```python
 MAX_REPAIRS      = 3     # maximale Reparaturzyklen pro Test-Run
 MAX_ITERATIONS   = 16    # Supervisor-Loop-Limit
-EXECUTOR_TIMEOUT = 120   # pytest-Subprocess-Timeout (Sekunden)
+EXECUTOR_TIMEOUT = 600   # pytest-Subprocess-Timeout (Sekunden)
 CHROMA_PATH      = "./chroma_db"
 EMBEDDING_MODEL  = "sentence-transformers/all-MiniLM-L6-v2"
 ```

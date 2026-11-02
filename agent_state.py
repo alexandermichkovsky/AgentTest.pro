@@ -16,8 +16,17 @@ CHECKPOINT_DIR = "checkpoints"
 # ─── Zentrale Konfiguration — in agent_nodes.py + agent_main.py importiert ───
 MAX_REPAIRS     = 3
 MAX_ITERATIONS  = 16
-MODEL_SONNET    = "claude-sonnet-4-6"
-MODEL_HAIKU     = "claude-haiku-4-5-20251001"
+# pytest-Timeout in Sekunden. 120 s war zu knapp: eine grüne Suite mit 36 Tests braucht schon
+# ~75 s, und jede fehlschlagende Playwright-Aktion wartet bis zu 30 s
+EXECUTOR_TIMEOUT = 600
+MODEL_OPUS      = "claude-opus-5-5"    # Codegen + Repair
+MODEL_SONNET    = "claude-sonnet-5-5"  # Supervisor, Testdaten, Report
+MODEL_HAIKU     = "claude-haiku-5-5"   # Strategie
+
+# Server-seitiger Fallback bei Ablehnung (stop_reason "refusal") — nur Opus/Sonnet,
+# Haiku 5.5 hat keinen Fallback (fallbacks-Parameter wäre dort ein 400)
+FALLBACK_BETA          = "server-side-fallback-2026-07-01"
+MODELLE_MIT_FALLBACK   = (MODEL_OPUS, MODEL_SONNET)
 
 
 def _safe_thread_id(thread_id: str) -> str:

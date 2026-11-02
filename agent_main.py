@@ -11,8 +11,9 @@ Architektur:
             for member in MEMBERS: graph.add_edge(member, "supervisor")
 
 Supervisor:
-  Ersetzt with_structured_output(RouteDecision) durch SDK tool_use +
-  tool_choice={"type": "any"} (erzwingt Tool-Aufruf = strukturierte Ausgabe).
+  Ersetzt with_structured_output(RouteDecision) durch SDK
+  Structured Output (output_config.format, JSON-Schema) — erzwungene Tool-Aufrufe
+  (tool_choice "any") lehnen die 5.5-Modelle ab.
 
 Checkpointing:
   save_checkpoint(state) nach jedem Agent-Aufruf ersetzt MemorySaver.
@@ -21,6 +22,7 @@ Checkpointing:
 
 import os
 import sys
+import json
 import argparse
 from dotenv import load_dotenv
 
@@ -63,7 +65,7 @@ langfuse_context = _LangfuseContext()
 
 from agent_state import TeamState, save_checkpoint, load_checkpoint, MAX_REPAIRS, MAX_ITERATIONS, MODEL_SONNET
 from agent_nodes import (
-    _client,   # einmaliger SDK-Client — nicht doppelt instanziieren
+    _sende,    # gemeinsamer Request-Helper (einmaliger SDK-Client + Fallback)
     app_context_node,
     strategy_node,
     testdata_node,
@@ -122,29 +124,27 @@ Entscheide welcher Agent als nächstes den größten Fortschritt bringt.
 Nach {max_repairs} Repair-Versuchen ohne Erfolg ist ein Report sinnvoller als weiteres Reparieren.
 FINISH nur wenn der Report erstellt wurde."""
 
-# Tool-Schema — ersetzt Pydantic RouteDecision + with_structured_output
-ROUTE_TOOL = {
-    "name": "route_to_agent",
-    "description": "Wähle den nächsten Agent aus der Liste.",
-    "input_schema": {
-        "type": "object",
-        "properties": {
-            "next": {
-                "type": "string",
-                "enum": [
-                    "app_context_agent", "strategy_agent", "testdata_agent",
-                    "codegen_agent", "executor_agent", "repair_agent",
-                    "report_agent", "FINISH",
-                ],
-                "description": "Name des nächsten Agents oder FINISH.",
-            },
-            "reasoning": {
-                "type": "string",
-                "description": "Begründung für die Entscheidung (1-2 Sätze).",
-            },
+# JSON-Schema für Structured Output — ersetzt Pydantic RouteDecision + with_structured_output.
+# Früher ein Tool mit tool_choice "any"; erzwungene Tool-Aufrufe lehnen die 5.5-Modelle mit 400 ab.
+ROUTE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "next": {
+            "type": "string",
+            "enum": [
+                "app_context_agent", "strategy_agent", "testdata_agent",
+                "codegen_agent", "executor_agent", "repair_agent",
+                "report_agent", "FINISH",
+            ],
+            "description": "Name des nächsten Agents oder FINISH.",
         },
-        "required": ["next", "reasoning"],
+        "reasoning": {
+            "type": "string",
+            "description": "Begründung für die Entscheidung (1-2 Sätze).",
+        },
     },
+    "required": ["next", "reasoning"],
+    "additionalProperties": False,
 }
 
 
@@ -215,34 +215,37 @@ def supervisor(state: TeamState) -> str:
             "content": "Welcher Agent soll als nächstes ausgeführt werden?",
         })
 
-    # ── LLM-Aufruf mit tool_choice="any" — erzwingt Tool-Aufruf ─────────────
-    # Äquivalent zu: supervisor_llm = llm.with_structured_output(RouteDecision)
-    response = _client.messages.create(
-        model=MODEL_SONNET,
-        max_tokens=256,
-        system=system_prompt,
-        messages=messages_for_api,
-        tools=[ROUTE_TOOL],
-        tool_choice={"type": "any"},   # erzwingt genau einen Tool-Aufruf
-    )
+    # ── LLM-Aufruf mit Structured Output — garantiert JSON nach ROUTE_SCHEMA ──
+    # Äquivalent zu: supervisor_llm = llm.with_structured_output(RouteDecision, method="json_schema")
+    # effort "low": Routing ist einfach; das Denken zählt gegen max_tokens
+    response = _sende({
+        "model": MODEL_SONNET,
+        "max_tokens": 4096,
+        "system": system_prompt,
+        "messages": messages_for_api,
+        "output_config": {
+            "effort": "low",
+            "format": {"type": "json_schema", "schema": ROUTE_SCHEMA},
+        },
+    })
 
-    # Tool-Use Block extrahieren
-    tool_block = next(
-        (block for block in response.content if block.type == "tool_use"),
+    # Antwort kann mit (leeren) thinking-Blöcken beginnen — Text-Block nach type suchen
+    text_block = next(
+        (block for block in response.content if block.type == "text"),
         None,
     )
 
-    if tool_block is None:
-        # Sollte bei tool_choice="any" nicht passieren — defensiver Fallback
+    if text_block is None:
+        # z.B. stop_reason "refusal" oder "max_tokens" — defensiver Fallback
         fallback = _korrigiere_route("FINISH", state.repair_attempts, report_fertig)
-        print(f"[SUPERVISOR] WARN: kein tool_use block — Fallback {fallback}")
+        print(f"[SUPERVISOR] WARN: keine Antwort (stop_reason={response.stop_reason}) — Fallback {fallback}")
         langfuse_context.update_current_observation(
             output=fallback,
-            metadata={"reason": "fallback: kein tool_use block"},
+            metadata={"reason": f"fallback: stop_reason={response.stop_reason}"},
         )
         return fallback
 
-    decision = tool_block.input
+    decision = json.loads(text_block.text)
     reasoning  = decision.get("reasoning", "")
     next_agent = _korrigiere_route(decision["next"], state.repair_attempts, report_fertig)
 

@@ -9,9 +9,9 @@ Architektur:
   app_context_agent → rohe App-Docs aus ChromaDB holen  (kein LLM)
   strategy_agent    → Teststrategie, Testkonzepte, Risiken, Akzeptanzkriterien (Haiku, 1×)
   testdata_agent    → Testdaten-JSON aus ChromaDB + App-Kontext generieren (Sonnet)
-  codegen_agent     → Playwright pytest-Skript generieren  (LLM, 1×)
+  codegen_agent     → Playwright pytest-Skript generieren  (Opus, 1×)
   executor_node  → Skript ausführen via subprocess      (kein LLM!)
-  repair_agent   → nur fehlgeschlagene Funktionen fixen (LLM, max 3×)
+  repair_agent   → nur fehlgeschlagene Funktionen fixen (Opus, max 3×)
   report_agent   → stdout/stderr → strukturierter Report
 """
 
@@ -75,10 +75,27 @@ def _get_vectorstore() -> Chroma:
 MEMBERS = ["app_context_agent", "strategy_agent", "testdata_agent", "codegen_agent", "executor_agent", "repair_agent", "report_agent"]
 MAX_REPAIRS = 3
 MAX_ITERATIONS = 16  # Supervisor-Limit — danach wird nur noch der Report erzwungen
+# pytest-Timeout in Sekunden. 120 s war zu knapp: eine grüne Suite mit 36 Tests braucht schon
+# ~75 s, und jede fehlschlagende Playwright-Aktion wartet bis zu 30 s
+EXECUTOR_TIMEOUT = 600
 
-llm = ChatAnthropic(model="claude-sonnet-4-6", max_tokens=4096)
-llm_codegen = ChatAnthropic(model="claude-sonnet-4-6", max_tokens=8192)  # Codegen braucht mehr Platz
-llm_haiku = ChatAnthropic(model="claude-haiku-4-5-20251001", max_tokens=4096)  # Strategy: günstig
+MODEL_OPUS = "claude-opus-5-5"      # Codegen + Repair
+MODEL_SONNET = "claude-sonnet-5-5"  # Supervisor, Testdaten, Report
+MODEL_HAIKU = "claude-haiku-5-5"    # Strategie
+
+# Server-seitiger Fallback bei Ablehnung (stop_reason "refusal") — nur Opus/Sonnet,
+# Haiku 5.5 hat keinen Fallback. Das SDK kennt 'fallbacks' noch nicht → extra_body.
+_FALLBACK = {
+    "betas": ["server-side-fallback-2026-07-01"],
+    "model_kwargs": {"extra_body": {"fallbacks": "default"}},
+}
+
+# Die 5.5-Modelle denken immer (adaptiv) — effort steuert wie viel, Denken zählt gegen max_tokens
+llm = ChatAnthropic(model=MODEL_SONNET, max_tokens=16000, effort="medium", **_FALLBACK)  # Testdaten + Report
+llm_supervisor = ChatAnthropic(model=MODEL_SONNET, max_tokens=4096, effort="low", **_FALLBACK)  # Routing ist einfach
+# Codegen + Repair: Skript (~6k Tokens) + Denken → 64000, nur per Streaming ohne Timeout-Risiko
+llm_codegen = ChatAnthropic(model=MODEL_OPUS, max_tokens=64000, effort="high", streaming=True, **_FALLBACK)
+llm_haiku = ChatAnthropic(model=MODEL_HAIKU, max_tokens=8000, effort="medium")  # Strategy: günstig
 
 # ─── State ────────────────────────────────────────────────────────────────────
 
@@ -324,7 +341,9 @@ class RouteDecision(BaseModel):
     next: Literal["app_context_agent", "strategy_agent", "testdata_agent", "codegen_agent", "executor_agent", "repair_agent", "report_agent", "FINISH"]
     reasoning: str
 
-supervisor_llm = llm.with_structured_output(RouteDecision)
+# json_schema = Structured Output (output_config.format). Die Default-Methode erzwingt einen
+# Tool-Aufruf (tool_choice) — das lehnen die 5.5-Modelle mit 400 ab.
+supervisor_llm = llm_supervisor.with_structured_output(RouteDecision, method="json_schema")
 
 SUPERVISOR_PROMPT = """Du bist ein erfahrener Test-Manager.
 Dein Ziel: eine Web-Applikation vollständig und zuverlässig testen.
@@ -705,6 +724,15 @@ def _collect_dom_snapshots() -> list[dict]:
     return snapshots
 
 
+def _als_text(daten: bytes | str | None) -> str:
+    """TimeoutExpired.stdout ist je nach Plattform bytes, str oder None."""
+    if daten is None:
+        return ""
+    if isinstance(daten, bytes):
+        return daten.decode("utf-8", errors="replace")
+    return daten
+
+
 def _clear_snapshots() -> None:
     for path in glob.glob("test_snapshots/*"):
         try:
@@ -734,17 +762,23 @@ def executor_node(state: TeamState) -> dict:
         proc = subprocess.run(
             # sys.executable statt "python" — sonst landet pytest unter Windows im System-Python ohne playwright
             [sys.executable, "-m", "pytest", script_path, "-v", "--tb=short", "--no-header"],
-            capture_output=True, text=True, timeout=120,
+            capture_output=True, text=True, timeout=EXECUTOR_TIMEOUT,
             # pytest-Ausgabe einheitlich als UTF-8 — Testnamen/Meldungen mit Sonderzeichen
             encoding="utf-8", errors="replace",
-            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+            # ungepuffert, damit beim Timeout die bis dahin geschriebene Ausgabe nicht im Puffer verloren geht
+            env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"},
         )
         output = proc.stdout + ("\n" + proc.stderr if proc.stderr.strip() else "")
         passed = proc.returncode == 0
-    except subprocess.TimeoutExpired:
-        output, passed, proc = "Timeout nach 120s", False, type("p", (), {"returncode": -1})()
+        returncode = proc.returncode
+    except subprocess.TimeoutExpired as e:
+        # Bisherige Ausgabe behalten — die "-v"-Zeilen der bis dahin fehlgeschlagenen Tests braucht
+        # der Repair-Agent, sonst bleibt ihm nur die teure Komplett-Reparatur
+        output = _als_text(e.stdout) + f"\nTimeout nach {EXECUTOR_TIMEOUT}s — pytest abgebrochen"
+        passed, returncode = False, -1
+        print(f"[EXECUTOR] ✗ Timeout nach {EXECUTOR_TIMEOUT}s")
     except FileNotFoundError:
-        output, passed, proc = "pytest nicht gefunden", False, type("p", (), {"returncode": -1})()
+        output, passed, returncode = "pytest nicht gefunden", False, -1
 
     dom_snapshots = _collect_dom_snapshots() if not passed else []
     if dom_snapshots:
@@ -762,7 +796,7 @@ def executor_node(state: TeamState) -> dict:
             "agent": "executor_agent",
             "result": output,
             "passed": passed,
-            "returncode": proc.returncode,
+            "returncode": returncode,
             "dom_snapshots": dom_snapshots,
         }],
         "last_agent": "executor_agent",
@@ -825,7 +859,7 @@ def repair_node(state: TeamState) -> dict:
     if not failed_names:
         print("[REPAIR] Keine Testnamen extrahierbar — Fallback auf komplettes Skript")
         # Komplettes Skript senden (früher [:4000] → LLM gab gekürztes Skript zurück, Tests gingen verloren)
-        # llm_codegen: 8192 Output-Tokens, damit das reparierte Skript vollständig zurückkommt
+        # llm_codegen (Opus, 64000 Tokens gestreamt), damit das reparierte Skript vollständig zurückkommt
         chain = ChatPromptTemplate.from_template(REPAIR_PROMPT_FULL) | llm_codegen | StrOutputParser()
         raw = chain.invoke({
             "pytest_output": pytest_output[:2000],
@@ -852,7 +886,7 @@ def repair_node(state: TeamState) -> dict:
     fixed_script = current_script
     repaired = []
 
-    chain = ChatPromptTemplate.from_template(REPAIR_PROMPT_FUNC) | llm | StrOutputParser()
+    chain = ChatPromptTemplate.from_template(REPAIR_PROMPT_FUNC) | llm_codegen | StrOutputParser()
 
     for func_name in failed_names:
         func_source = _extract_function_source(current_script, func_name)
